@@ -1,7 +1,7 @@
 //! Dynamically-updatable configuration focused on ergonomics.
 
 use std::any;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
@@ -16,15 +16,15 @@ pub struct Config<T: ConfigType> {
 }
 
 impl<T: ConfigType> Config<T> {
-    pub fn get(&self, cfgs: &ConfigSet) -> T {
+    pub fn get(&self, cfgs: &Configs) -> T {
         cfgs.get(self)
     }
 
-    pub fn shared(&self, cfgs: &ConfigSet) -> ConfigShared<T> {
+    pub fn shared(&self, cfgs: &Configs) -> ConfigShared<T> {
         ConfigShared(cfgs.shared(self).clone())
     }
 
-    pub fn set(&self, cfgs: &ConfigSet, val: impl Into<T>) {
+    pub fn set(&self, cfgs: &Configs, val: impl Into<T>) {
         cfgs.set(self, val)
     }
 }
@@ -61,11 +61,11 @@ impl<T: ConfigType> ConfigShared<T> {
 }
 
 #[derive(Default, Clone)]
-pub struct ConfigSet {
-    by_name: HashMap<String, ConfigVal>,
+pub struct Configs {
+    by_name: BTreeMap<String, ConfigVal>,
 }
 
-impl ConfigSet {
+impl Configs {
     pub fn add<T: ConfigType>(mut self, meta: &Config<T>) -> Self {
         self.reg(meta);
         self
@@ -121,6 +121,27 @@ impl ConfigSet {
     }
 }
 
+/// Use the prometheus scrape format as the display format
+impl std::fmt::Display for Configs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (name, val) in &self.by_name {
+            let () = f.write_fmt(format_args!("{} {}\n", name, val))?;
+        }
+        Ok(())
+    }
+}
+
+/// For brevity, pretend this is a struct with the contained values as names.
+impl std::fmt::Debug for Configs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut x = f.debug_struct("ConfigSet");
+        for (name, val) in &self.by_name {
+            x.field(name, val);
+        }
+        x.finish()
+    }
+}
+
 #[derive(Clone)]
 pub struct ConfigUpdate {
     pub name: String,
@@ -151,6 +172,22 @@ impl ConfigVal {
             }
             (ConfigVal::Bool(_), _) | (ConfigVal::String(_), _) => todo!("WIP"),
         }
+    }
+}
+
+impl std::fmt::Display for ConfigVal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigVal::Bool(x) => bool::get(x).fmt(f),
+            // WIP escaping
+            ConfigVal::String(x) => <Arc<String>>::get(x).fmt(f),
+        }
+    }
+}
+
+impl std::fmt::Debug for ConfigVal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
     }
 }
 
@@ -217,7 +254,7 @@ mod tests {
 
     #[test]
     fn cfgz() {
-        let cfgs = ConfigSet::default().add(&BOOL).add(&STRING);
+        let cfgs = Configs::default().add(&BOOL).add(&STRING);
         let b = BOOL.shared(&cfgs);
         let s = STRING.shared(&cfgs);
 
@@ -245,5 +282,15 @@ mod tests {
         assert_eq!(b.get(), false);
         assert_eq!(*STRING.get(&cfgs), "baz");
         assert_eq!(*s.get(), "baz");
+    }
+
+    #[test]
+    fn fmt() {
+        let cfgs = Configs::default().add(&BOOL).add(&STRING);
+        assert_eq!(format!("{}", cfgs), "bool false\nstring foo\n");
+        assert_eq!(
+            format!("{:?}", cfgs),
+            "ConfigSet { bool: false, string: foo }"
+        );
     }
 }
