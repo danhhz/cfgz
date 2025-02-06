@@ -1,4 +1,34 @@
 //! Dynamically-updatable configuration focused on ergonomics.
+//!
+//! The primary goal of this library is to make dynamic configuration easy
+//! enough that one never feels the need to hardcode a magic constant.
+//! Similarly, it should be just as easy to wrap code in "feature flags", both
+//! for initial rollout and for emergencies.
+//!
+//! Once the plumbing has been established, the theoretical minimum for adding a
+//! new flag is 1) define it and 2) use it. This library achieves that minimum:
+//!
+//! ```rust
+//! # use cfgz::*;
+//! const FOO: Config<bool> = new!("foo", false, "description");
+//! fn bar(cfgs: &Configs) {
+//!     eprintln!("{}", FOO.get(cfgs));
+//! }
+//! ```
+//!
+//! To establish the plumbing:
+//!
+//! - [Configs] is a bag of config values. A cloned copy will share values with
+//!   the original (i.e. an update to either will affect both). Cloning is
+//!   marginally expensive, but all methods (other than registering new configs)
+//!   take `&self` so it's possible to pass it around in an `Arc`.
+//! - However, [Config::default] will get you a new bag of configs
+//!   _disconnected_ from previous ones. This allows for unit tests, etc to
+//!   avoid interfering with each other.
+//! - WIP describe the static registry.
+//! - [Config::get] involves looking up the config by name in a `BTreeMap`. To
+//!   amortize this, use [Config::shared] and [ConfigShared::get]. This latter
+//!   is just an atomic load or mutex lock.
 
 use std::any;
 use std::collections::BTreeMap;
@@ -6,7 +36,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Config<T: ConfigType> {
     pub name: &'static str,
     pub default: T::Const,
@@ -52,6 +82,7 @@ pub trait ConfigType: Into<ConfigVal> {
     fn downcast(val: &ConfigVal) -> Option<&Arc<Self::Shared>>;
 }
 
+#[derive(Clone, Debug)]
 pub struct ConfigShared<T: ConfigType>(Arc<T::Shared>);
 
 impl<T: ConfigType> ConfigShared<T> {
@@ -121,27 +152,6 @@ impl Configs {
     }
 }
 
-/// Use the prometheus scrape format as the display format
-impl std::fmt::Display for Configs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (name, val) in &self.by_name {
-            let () = f.write_fmt(format_args!("{} {}\n", name, val))?;
-        }
-        Ok(())
-    }
-}
-
-/// For brevity, pretend this is a struct with the contained values as names.
-impl std::fmt::Debug for Configs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut x = f.debug_struct("ConfigSet");
-        for (name, val) in &self.by_name {
-            x.field(name, val);
-        }
-        x.finish()
-    }
-}
-
 #[derive(Clone)]
 pub struct ConfigUpdate {
     pub name: String,
@@ -160,6 +170,7 @@ impl ConfigUpdate {
 #[derive(Clone)]
 pub enum ConfigVal {
     Bool(Arc<AtomicBool>),
+    // TODO: Use AtomicArc (or something like it) instead of the Mutex.
     String(Arc<Mutex<Arc<String>>>),
 }
 
@@ -172,22 +183,6 @@ impl ConfigVal {
             }
             (ConfigVal::Bool(_), _) | (ConfigVal::String(_), _) => todo!("WIP"),
         }
-    }
-}
-
-impl std::fmt::Display for ConfigVal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ConfigVal::Bool(x) => bool::get(x).fmt(f),
-            // WIP escaping
-            ConfigVal::String(x) => <Arc<String>>::get(x).fmt(f),
-        }
-    }
-}
-
-impl std::fmt::Debug for ConfigVal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
     }
 }
 
@@ -241,6 +236,43 @@ mod impls {
     impl From<Arc<String>> for ConfigVal {
         fn from(value: Arc<String>) -> Self {
             ConfigVal::String(Arc::new(value.into()))
+        }
+    }
+
+    impl std::fmt::Display for ConfigVal {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConfigVal::Bool(x) => bool::get(x).fmt(f),
+                // WIP escaping
+                ConfigVal::String(x) => <Arc<String>>::get(x).fmt(f),
+            }
+        }
+    }
+
+    impl std::fmt::Debug for ConfigVal {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(self, f)
+        }
+    }
+
+    /// Use the prometheus scrape format as the display format
+    impl std::fmt::Display for Configs {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            for (name, val) in &self.by_name {
+                let () = f.write_fmt(format_args!("{} {}\n", name, val))?;
+            }
+            Ok(())
+        }
+    }
+
+    /// For brevity, pretend this is a struct with the contained values as names.
+    impl std::fmt::Debug for Configs {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let mut x = f.debug_struct("ConfigSet");
+            for (name, val) in &self.by_name {
+                x.field(name, val);
+            }
+            x.finish()
         }
     }
 }
