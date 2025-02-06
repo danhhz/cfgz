@@ -1,0 +1,249 @@
+//! Dynamically-updatable configuration focused on ergonomics.
+
+use std::any;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub struct Config<T: ConfigType> {
+    pub name: &'static str,
+    pub default: T::Const,
+    pub desc: &'static str,
+    pub file: Option<&'static str>,
+    pub line: Option<u32>,
+}
+
+impl<T: ConfigType> Config<T> {
+    pub fn get(&self, cfgs: &ConfigSet) -> T {
+        cfgs.get(self)
+    }
+
+    pub fn shared(&self, cfgs: &ConfigSet) -> ConfigShared<T> {
+        ConfigShared(cfgs.shared(self).clone())
+    }
+
+    pub fn set(&self, cfgs: &ConfigSet, val: impl Into<T>) {
+        cfgs.set(self, val)
+    }
+}
+
+// WIP named args instead
+#[macro_export]
+macro_rules! new {
+    ($name:expr, $default:expr, $desc:expr) => {
+        // WIP register to a static global registry with one of the magic crates
+        Config {
+            name: $name,
+            default: $default,
+            desc: $desc,
+            file: Some(std::file!()),
+            line: Some(std::line!()),
+        }
+    };
+}
+
+pub trait ConfigType: Into<ConfigVal> {
+    type Const: Into<ConfigVal> + Clone;
+    type Shared: Send + Sync + 'static;
+
+    fn get(val: &Self::Shared) -> Self;
+    fn downcast(val: &ConfigVal) -> Option<&Arc<Self::Shared>>;
+}
+
+pub struct ConfigShared<T: ConfigType>(Arc<T::Shared>);
+
+impl<T: ConfigType> ConfigShared<T> {
+    pub fn get(&self) -> T {
+        T::get(&self.0)
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct ConfigSet {
+    by_name: HashMap<String, ConfigVal>,
+}
+
+impl ConfigSet {
+    pub fn add<T: ConfigType>(mut self, meta: &Config<T>) -> Self {
+        self.reg(meta);
+        self
+    }
+
+    pub fn reg<T: ConfigType>(&mut self, meta: &Config<T>) -> &mut Self {
+        let val = meta.default.clone().into();
+        let prev = self.by_name.insert(meta.name.to_owned(), val);
+        assert!(prev.is_none());
+        self
+    }
+
+    pub fn get<T: ConfigType>(&self, meta: &Config<T>) -> T {
+        T::get(self.shared(meta))
+    }
+
+    pub fn set<T: ConfigType>(&self, meta: &Config<T>, val: impl Into<T>) {
+        self.val(meta).set(T::into(val.into()))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &ConfigVal)> {
+        // WIP full meta instead of just name?
+        self.by_name.iter()
+    }
+
+    pub fn apply(&self, update: ConfigUpdate) {
+        let Some(val) = self.by_name.get(&update.name) else {
+            panic!("{} config {} not registered to set", "WIP", update.name)
+        };
+        val.set(update.val)
+    }
+
+    fn val<T: ConfigType>(&self, meta: &Config<T>) -> &ConfigVal {
+        let Some(val) = self.by_name.get(meta.name) else {
+            panic!(
+                "{} config {} not registered to set",
+                any::type_name::<T>(),
+                meta.name,
+            )
+        };
+        val
+    }
+
+    fn shared<T: ConfigType>(&self, meta: &Config<T>) -> &Arc<T::Shared> {
+        let Some(val) = T::downcast(self.val(meta)) else {
+            panic!(
+                "config {} was not of the expected type {}",
+                meta.name,
+                any::type_name::<T>(),
+            )
+        };
+        val
+    }
+}
+
+#[derive(Clone)]
+pub struct ConfigUpdate {
+    pub name: String,
+    pub val: ConfigVal,
+}
+
+impl ConfigUpdate {
+    pub fn new<T: ConfigType>(meta: &Config<T>, val: impl Into<T>) -> Self {
+        ConfigUpdate {
+            name: meta.name.to_owned(),
+            val: T::into(val.into()),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum ConfigVal {
+    Bool(Arc<AtomicBool>),
+    String(Arc<Mutex<Arc<String>>>),
+}
+
+impl ConfigVal {
+    fn set(&self, val: ConfigVal) {
+        match (self, &val) {
+            (ConfigVal::Bool(s), ConfigVal::Bool(v)) => s.store(bool::get(v), SeqCst),
+            (ConfigVal::String(s), ConfigVal::String(v)) => {
+                *s.lock().unwrap() = <Arc<String>>::get(v)
+            }
+            (ConfigVal::Bool(_), _) | (ConfigVal::String(_), _) => todo!("WIP"),
+        }
+    }
+}
+
+mod impls {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::Arc;
+
+    use super::*;
+
+    impl ConfigType for bool {
+        type Const = bool;
+        type Shared = AtomicBool;
+        fn get(val: &AtomicBool) -> bool {
+            val.load(SeqCst)
+        }
+        fn downcast(val: &ConfigVal) -> Option<&Arc<Self::Shared>> {
+            let ConfigVal::Bool(x) = val else {
+                return None;
+            };
+            Some(x)
+        }
+    }
+
+    impl ConfigType for Arc<String> {
+        type Const = &'static str;
+        type Shared = Mutex<Arc<String>>;
+        fn get(val: &Mutex<Arc<String>>) -> Arc<String> {
+            val.lock().unwrap().clone()
+        }
+        fn downcast(val: &ConfigVal) -> Option<&Arc<Self::Shared>> {
+            let ConfigVal::String(x) = val else {
+                return None;
+            };
+            Some(x)
+        }
+    }
+
+    impl From<bool> for ConfigVal {
+        fn from(value: bool) -> Self {
+            ConfigVal::Bool(Arc::new(value.into()))
+        }
+    }
+
+    impl From<&'static str> for ConfigVal {
+        fn from(value: &'static str) -> Self {
+            ConfigVal::from(Arc::new(value.to_owned()))
+        }
+    }
+
+    impl From<Arc<String>> for ConfigVal {
+        fn from(value: Arc<String>) -> Self {
+            ConfigVal::String(Arc::new(value.into()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOOL: Config<bool> = new!("bool", false, "a");
+    const STRING: Config<Arc<String>> = new!("string", "foo", "b");
+
+    #[test]
+    fn cfgz() {
+        let cfgs = ConfigSet::default().add(&BOOL).add(&STRING);
+        let b = BOOL.shared(&cfgs);
+        let s = STRING.shared(&cfgs);
+
+        // Verify defaults
+        assert_eq!(BOOL.get(&cfgs), false);
+        assert_eq!(b.get(), false);
+        assert_eq!(*STRING.get(&cfgs), "foo");
+        assert_eq!(*s.get(), "foo");
+
+        // Update via direct set
+        BOOL.set(&cfgs, true);
+        STRING.set(&cfgs, "bar".to_owned());
+        assert_eq!(BOOL.get(&cfgs), true);
+        assert_eq!(b.get(), true);
+        assert_eq!(*STRING.get(&cfgs), "bar");
+        assert_eq!(*s.get(), "bar");
+
+        // Update via ConfigUpdate
+        let updates = vec![
+            ConfigUpdate::new(&BOOL, false),
+            ConfigUpdate::new(&STRING, "baz".to_owned()),
+        ];
+        updates.into_iter().for_each(|x| cfgs.apply(x));
+        assert_eq!(BOOL.get(&cfgs), false);
+        assert_eq!(b.get(), false);
+        assert_eq!(*STRING.get(&cfgs), "baz");
+        assert_eq!(*s.get(), "baz");
+    }
+}
