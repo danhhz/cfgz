@@ -62,8 +62,17 @@ impl<T: ConfigType> Config<T> {
 // WIP named args instead
 #[macro_export]
 macro_rules! new {
-    ($name:expr, $default:expr, $desc:expr) => {
-        // WIP register to a static global registry with one of the magic crates
+    ($name:expr, $default:expr, $desc:expr) => {{
+        // WIP use ctor instead of inventory?
+        #[cfg(feature = "registry")]
+        {
+            inventory::submit! {
+                registry::Entry(||{
+                    ($name, ConfigVal::from($default))
+                })
+            };
+        }
+
         Config {
             name: $name,
             default: $default,
@@ -71,7 +80,7 @@ macro_rules! new {
             file: Some(std::file!()),
             line: Some(std::line!()),
         }
-    };
+    }};
 }
 
 pub trait ConfigType: Into<ConfigVal> {
@@ -97,6 +106,15 @@ pub struct Configs {
 }
 
 impl Configs {
+    #[cfg(feature = "registry")]
+    pub fn new_from_global_registry() -> Self {
+        let by_name = inventory::iter::<registry::Entry>()
+            .map(|x| (x.0)())
+            .map(|(name, val)| (name.to_owned(), val))
+            .collect();
+        Configs { by_name }
+    }
+
     pub fn add<T: ConfigType>(mut self, meta: &Config<T>) -> Self {
         self.reg(meta);
         self
@@ -184,6 +202,15 @@ impl ConfigVal {
             (ConfigVal::Bool(_), _) | (ConfigVal::String(_), _) => todo!("WIP"),
         }
     }
+}
+
+#[cfg(feature = "registry")]
+mod registry {
+    use crate::ConfigVal;
+
+    pub(crate) struct Entry(pub(crate) fn() -> (&'static str, ConfigVal));
+
+    inventory::collect!(Entry);
 }
 
 mod impls {
@@ -324,5 +351,12 @@ mod tests {
             format!("{:?}", cfgs),
             "ConfigSet { bool: false, string: foo }"
         );
+    }
+
+    #[test]
+    fn reg() {
+        let cfgs = Configs::new_from_global_registry();
+        assert_eq!(BOOL.get(&cfgs), false);
+        assert_eq!(*STRING.get(&cfgs), "foo");
     }
 }
