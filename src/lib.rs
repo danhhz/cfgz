@@ -22,10 +22,13 @@
 //!   the original (i.e. an update to either will affect both). Cloning is
 //!   marginally expensive, but all methods (other than registering new configs)
 //!   take `&self` so it's possible to pass it around in an `Arc`.
-//! - However, [Config::default] will get you a new bag of configs
-//!   _disconnected_ from previous ones. This allows for unit tests, etc to
-//!   avoid interfering with each other.
-//! - WIP describe the static registry.
+//! - However, [Configs::default] or [Configs::registered] will get you a new
+//!   bag of configs _disconnected_ from previous ones. This allows for unit
+//!   tests, etc to avoid interfering with each other.
+//! - For convenience, every defined config is added to a static, global
+//!   registry. However, note that this is just the set of available configs.
+//!   Each call to [Configs::registered] returns a new, independant bag of
+//!   configs.
 //! - [Config::get] involves looking up the config by name in a `BTreeMap`. To
 //!   amortize this, use [Config::shared] and [ConfigShared::get]. This latter
 //!   is just an atomic load or mutex lock.
@@ -36,6 +39,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 
+/// Metadata about a dynamically updateable configuration value.
 #[derive(Clone, Debug)]
 pub struct Config<T: ConfigType> {
     pub name: &'static str,
@@ -46,28 +50,34 @@ pub struct Config<T: ConfigType> {
 }
 
 impl<T: ConfigType> Config<T> {
+    /// Helper for [Configs::get].
     pub fn get(&self, cfgs: &Configs) -> T {
         cfgs.get(self)
     }
 
+    /// Amortizes the cost of looking this config up in the set by name.
+    ///
+    /// Returns a value that can cheaply (atomic load/mutex lock) return the
+    /// value of this config in the passed set.
     pub fn shared(&self, cfgs: &Configs) -> ConfigShared<T> {
         ConfigShared(cfgs.shared(self).clone())
     }
 
+    /// Helper for [Configs::set].
     pub fn set(&self, cfgs: &Configs, val: impl Into<T>) {
         cfgs.set(self, val)
     }
 }
 
-// WIP named args instead
+/// Constructs a [Config] and adds it to the static, global registry (see
+/// [Configs::registered]).
 #[macro_export]
 macro_rules! new {
     ($name:expr, $default:expr, $desc:expr) => {{
-        // WIP use ctor instead of inventory?
         #[cfg(feature = "registry")]
         {
             inventory::submit! {
-                registry::Entry(||{
+                $crate::registry::Entry(||{
                     ($name, ConfigVal::from($default))
                 })
             };
@@ -83,6 +93,7 @@ macro_rules! new {
     }};
 }
 
+/// A type that can be used as a configuation value.
 pub trait ConfigType: Into<ConfigVal> {
     type Const: Into<ConfigVal> + Clone;
     type Shared: Send + Sync + 'static;
@@ -91,23 +102,27 @@ pub trait ConfigType: Into<ConfigVal> {
     fn downcast(val: &ConfigVal) -> Option<&Arc<Self::Shared>>;
 }
 
+/// See [Config::shared].
 #[derive(Clone, Debug)]
 pub struct ConfigShared<T: ConfigType>(Arc<T::Shared>);
 
 impl<T: ConfigType> ConfigShared<T> {
+    /// See [Configs::get].
     pub fn get(&self) -> T {
         T::get(&self.0)
     }
 }
 
+/// A set of named dynamically updateable configuration values.
 #[derive(Default, Clone)]
 pub struct Configs {
     by_name: BTreeMap<String, ConfigVal>,
 }
 
 impl Configs {
+    /// Returns every [Config] constructed in this binary (via linker magic).
     #[cfg(feature = "registry")]
-    pub fn new_from_global_registry() -> Self {
+    pub fn registered() -> Self {
         let by_name = inventory::iter::<registry::Entry>()
             .map(|x| (x.0)())
             .map(|(name, val)| (name.to_owned(), val))
@@ -115,11 +130,13 @@ impl Configs {
         Configs { by_name }
     }
 
+    /// Helper for [Self::reg] to allow chaining.
     pub fn add<T: ConfigType>(mut self, meta: &Config<T>) -> Self {
         self.reg(meta);
         self
     }
 
+    /// Adds the given [Config] definition to this set.
     pub fn reg<T: ConfigType>(&mut self, meta: &Config<T>) -> &mut Self {
         let val = meta.default.clone().into();
         let prev = self.by_name.insert(meta.name.to_owned(), val);
@@ -127,33 +144,35 @@ impl Configs {
         self
     }
 
+    /// Returns the current value of the given config.
     pub fn get<T: ConfigType>(&self, meta: &Config<T>) -> T {
         T::get(self.shared(meta))
     }
 
+    /// Updates the current value of the given config, in this set as well as
+    /// any others linked via `clone`.
     pub fn set<T: ConfigType>(&self, meta: &Config<T>, val: impl Into<T>) {
         self.val(meta).set(T::into(val.into()))
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &ConfigVal)> {
-        // WIP full meta instead of just name?
-        self.by_name.iter()
-    }
-
+    /// Updates the current value of the given config, in this set as well as
+    /// any others linked via `clone`.
     pub fn apply(&self, update: ConfigUpdate) {
         let Some(val) = self.by_name.get(&update.name) else {
-            panic!("{} config {} not registered to set", "WIP", update.name)
+            panic!("config {} not registered to set", update.name)
         };
         val.set(update.val)
     }
 
+    /// Returns the name and current value of every config registered to this
+    /// set.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &ConfigVal)> {
+        self.by_name.iter()
+    }
+
     fn val<T: ConfigType>(&self, meta: &Config<T>) -> &ConfigVal {
         let Some(val) = self.by_name.get(meta.name) else {
-            panic!(
-                "{} config {} not registered to set",
-                any::type_name::<T>(),
-                meta.name,
-            )
+            panic!("config {} not registered to set", meta.name)
         };
         val
     }
@@ -170,6 +189,9 @@ impl Configs {
     }
 }
 
+/// An abstract representation of setting a config to a new value.
+///
+/// Intended to be serialized for RPC and/or made durable.
 #[derive(Clone)]
 pub struct ConfigUpdate {
     pub name: String,
@@ -177,6 +199,11 @@ pub struct ConfigUpdate {
 }
 
 impl ConfigUpdate {
+    /// Constructs a new [ConfigUpdate] representing setting the given config to
+    /// the given value.
+    ///
+    /// No changes are made to any config values by this method. See
+    /// [Configs::apply].
     pub fn new<T: ConfigType>(meta: &Config<T>, val: impl Into<T>) -> Self {
         ConfigUpdate {
             name: meta.name.to_owned(),
@@ -185,6 +212,7 @@ impl ConfigUpdate {
     }
 }
 
+/// An object-safe represenation of a shared config value.
 #[derive(Clone)]
 pub enum ConfigVal {
     Bool(Arc<AtomicBool>),
@@ -199,17 +227,17 @@ impl ConfigVal {
             (ConfigVal::String(s), ConfigVal::String(v)) => {
                 *s.lock().unwrap() = <Arc<String>>::get(v)
             }
-            (ConfigVal::Bool(_), _) | (ConfigVal::String(_), _) => todo!("WIP"),
+            (ConfigVal::Bool(_), _) | (ConfigVal::String(_), _) => {
+                panic!("cannot set {:?} type to {:?}", self, val)
+            }
         }
     }
 }
 
 #[cfg(feature = "registry")]
-mod registry {
-    use crate::ConfigVal;
-
-    pub(crate) struct Entry(pub(crate) fn() -> (&'static str, ConfigVal));
-
+#[doc(hidden)]
+pub mod registry {
+    pub struct Entry(pub fn() -> (&'static str, crate::ConfigVal));
     inventory::collect!(Entry);
 }
 
@@ -270,7 +298,6 @@ mod impls {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
                 ConfigVal::Bool(x) => bool::get(x).fmt(f),
-                // WIP escaping
                 ConfigVal::String(x) => <Arc<String>>::get(x).fmt(f),
             }
         }
@@ -285,6 +312,7 @@ mod impls {
     /// Use the prometheus scrape format as the display format
     impl std::fmt::Display for Configs {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            // TODO: Proper escaping.
             for (name, val) in &self.by_name {
                 let () = f.write_fmt(format_args!("{} {}\n", name, val))?;
             }
@@ -354,8 +382,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "registry")]
     fn reg() {
-        let cfgs = Configs::new_from_global_registry();
+        let cfgs = Configs::registered();
         assert_eq!(BOOL.get(&cfgs), false);
         assert_eq!(*STRING.get(&cfgs), "foo");
     }
